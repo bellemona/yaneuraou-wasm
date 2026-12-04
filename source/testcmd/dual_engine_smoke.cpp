@@ -1,0 +1,496 @@
+// Experimental integration test. This file replaces main.cpp only when
+// DUAL_ENGINE_SMOKE=1 and receives the SFNN directory and ONNX model path.
+// Pass --pv-mate to also exercise FukauraOu's PV mate search, and optionally
+// --reload-eval DIR to check switching between two SFNN parameter sets.
+// --split-numa POLICY additionally applies a two-node NUMA policy during reload.
+#include "../attacks.h"
+#include "../bitboard.h"
+#include "../engine/dlshogi-engine/FukauraOuEngine.h"
+#include "../engine/dlshogi-engine/UctSearch.h"
+#include "../engine/yaneuraou-engine/yaneuraou-search.h"
+#include "../extra/sfen_packer.h"
+#include "../misc.h"
+#include "../position.h"
+#include "../thread.h"
+#include "../usi.h"
+#include "../usioption.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <thread>
+
+using namespace YaneuraOu;
+
+namespace {
+void set_option(IEngine& engine, const std::string& name, const std::string& value) {
+    if (!engine.get_options().count(name)) {
+        std::cerr << "dual engine test option not found: " << name << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+    std::istringstream args("name " + name + " value " + value);
+    engine.get_options().setoption(args);
+}
+
+void configure_engines(IEngine& alpha, IEngine& fukaura, const char* evalDir,
+                       const std::filesystem::path& model, bool pvMate) {
+    set_option(alpha, "EvalDir", evalDir);
+    set_option(alpha, "Threads", "2");
+    set_option(alpha, "USI_Hash", "16");
+    set_option(alpha, "BookFile", "no_book");
+    set_option(fukaura, "EvalDir", model.parent_path().u8string());
+    set_option(fukaura, "DNN_Model", model.filename().u8string());
+    set_option(fukaura, "BookFile", "no_book");
+    set_option(fukaura, "UCT_Threads", "2");
+    set_option(fukaura, "DNN_Batch_Size", "1");
+    set_option(fukaura, "UCT_NodeLimit", "100000");
+    set_option(fukaura, "PV_Mate_Search_Threads", pvMate ? "1" : "0");
+    set_option(fukaura, "PV_Mate_Search_Nodes", "10000");
+    set_option(fukaura, "LeafDfpnNodesLimit", "0");
+}
+
+bool test_qsearch_psv(Search::YaneuraOuEngine& engine) {
+    const auto prefix = std::filesystem::temp_directory_path()
+                      / ("yane-qsearch-smoke-" + std::to_string(
+                           std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto input = prefix.string() + ".input.psv";
+    const auto output = prefix.string() + ".output.psv";
+    struct Cleanup {
+        std::string input, output;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove(input, error);
+            std::filesystem::remove(output, error);
+        }
+    } cleanup{input, output};
+
+    Position pos;
+    pos.set_hirate();
+    PsvRecord record{};
+    pos.sfen_pack(record.sfen);
+    record.gamePly = pos.game_ply();
+    {
+        std::ofstream file(input, std::ios::binary);
+        for (int i = 0; i < 8; ++i)
+            file.write(reinterpret_cast<const char*>(&record), sizeof(record));
+        if (!file)
+            return false;
+    }
+
+    std::string message;
+    if (!engine.qsearch_psv(input, output, 2, message)
+        || message.find("records=8 ") == std::string::npos
+        || message.find("workers=2") == std::string::npos) {
+        std::cerr << "qsearch_psv failed: " << message << '\n';
+        return false;
+    }
+    std::ifstream file(output, std::ios::binary);
+    for (int i = 0; i < 8; ++i) {
+        if (!file.read(reinterpret_cast<char*>(&record), sizeof(record))
+            || pos.set_from_packed_sfen(record.sfen, false, record.gamePly))
+            return false;
+    }
+    return file.peek() == std::ifstream::traits_type::eof();
+}
+
+// ふかうら王を先に破棄しても、通常探索が独立して動き続ける。
+bool test_reverse_destruction(const char* evalDir, const std::filesystem::path& model,
+                              bool pvMate) {
+    std::atomic<int> alphaResults{0}, fukauraResults{0};
+    auto alpha = std::make_unique<Search::YaneuraOuEngine>();
+    auto fukaura = std::make_unique<dlshogi::FukauraOuEngine>();
+    USIEngine alphaUsi, fukauraUsi;
+    alphaUsi.set_engine(*alpha);
+    fukauraUsi.set_engine(*fukaura);
+    configure_engines(*alpha, *fukaura, evalDir, model, pvMate);
+    alpha->set_on_bestmove([&](std::string_view, std::string_view) { ++alphaResults; });
+    fukaura->set_on_bestmove([&](std::string_view, std::string_view) { ++fukauraResults; });
+    alpha->isready();
+    fukaura->isready();
+    if (alpha->set_position(StartSFEN, {}) || fukaura->set_position(StartSFEN, {}))
+        return false;
+
+    Search::LimitsType limits;
+    limits.infinite = 1;
+    limits.startTime = now();
+    fukaura->searcher.search_limits.nodes_searched = 0;
+    alpha->go(limits);
+    fukaura->go(limits);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((!alpha->threads.nodes_searched() || !fukaura->searcher.search_limits.nodes_searched)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!alpha->threads.nodes_searched() || !fukaura->searcher.search_limits.nodes_searched)
+        return false;
+
+    fukaura.reset();
+    const auto before = alpha->threads.nodes_searched();
+    const auto progressDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (alpha->threads.nodes_searched() <= before
+           && std::chrono::steady_clock::now() < progressDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool continued = alpha->threads.nodes_searched() > before;
+    alpha->stop();
+    alpha->wait_for_search_finished();
+    return continued && alphaResults == 1 && fukauraResults == 1;
+}
+
+bool has_split_binding(const Search::YaneuraOuEngine& engine) {
+    const auto counts = engine.get_bound_thread_count_by_numa_node();
+    if (counts.size() == 2 && counts[0].first == 1 && counts[1].first == 1)
+        return true;
+    std::cerr << "unexpected NUMA thread binding:";
+    for (const auto& count : counts)
+        std::cerr << ' ' << count.first << '/' << count.second;
+    std::cerr << '\n';
+    return false;
+}
+
+bool split_network_matches(const Search::YaneuraOuEngine& engine, usize expectedHash) {
+    const auto statuses = engine.network.get_status_and_errors();
+    if (statuses.size() != 2) {
+        std::cerr << "expected two network replicas, got " << statuses.size() << '\n';
+        return false;
+    }
+    for (NumaIndex index = 0; index < statuses.size(); ++index) {
+        if (statuses[index].first == SystemWideSharedConstantAllocationStatus::NoAllocation) {
+            std::cerr << "network replica " << index << " was not initialized";
+            if (statuses[index].second)
+                std::cerr << ": " << *statuses[index].second;
+            std::cerr << '\n';
+            return false;
+        }
+        const auto actualHash = engine.network[NumaReplicatedAccessToken(index)].get_content_hash();
+        if (actualHash != expectedHash) {
+            std::cerr << "network replica " << index << " has hash " << actualHash
+                      << ", expected " << expectedHash << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+}
+
+int main(int argc, char** argv) {
+    bool pvMate = false;
+    const char* reloadEval = nullptr;
+    const char* splitNuma = nullptr;
+    if (argc < 3) {
+        std::cerr << "usage: dual-engine-smoke SFNN_DIR MODEL_ONNX [--pv-mate] "
+                     "[--reload-eval DIR] [--split-numa POLICY]\n";
+        return 2;
+    }
+    for (int i = 3; i < argc; ++i) {
+        if (std::string(argv[i]) == "--pv-mate" && !pvMate)
+            pvMate = true;
+        else if (std::string(argv[i]) == "--reload-eval" && !reloadEval && i + 1 < argc)
+            reloadEval = argv[++i];
+        else if (std::string(argv[i]) == "--split-numa" && !splitNuma && i + 1 < argc)
+            splitNuma = argv[++i];
+        else {
+            std::cerr << "invalid dual-engine-smoke argument: " << argv[i] << '\n';
+            return 2;
+        }
+    }
+    if (splitNuma && !reloadEval) {
+        std::cerr << "--split-numa requires --reload-eval\n";
+        return 2;
+    }
+    CommandLine::g.set_arg(argc, argv);
+    Bitboards::init();
+    Attacks::init();
+    Position::init();
+
+    auto alphaOwner = std::make_unique<Search::YaneuraOuEngine>();
+    auto& alphaBeta = *alphaOwner;
+    auto fukauraOwner = std::make_unique<dlshogi::FukauraOuEngine>();
+    auto& fukaura = *fukauraOwner;
+    USIEngine alphaUsi, fukauraUsi;
+    alphaUsi.set_engine(alphaBeta);
+    fukauraUsi.set_engine(fukaura);
+
+    if (alphaBeta.thread_allocation_information_as_string() != "Using 0 thread") {
+        std::cerr << "standard engine reported threads before initialization\n";
+        return 1;
+    }
+
+    const auto model = std::filesystem::absolute(path_from_utf8(argv[2]));
+    set_option(alphaBeta, "NumaPolicy", "system");
+    configure_engines(alphaBeta, fukaura, argv[1], model, pvMate);
+
+    std::atomic<int> alphaResults{0}, fukauraResults{0};
+    alphaBeta.set_on_bestmove([&](std::string_view, std::string_view) { ++alphaResults; });
+    fukaura.set_on_bestmove([&](std::string_view, std::string_view) { ++fukauraResults; });
+    alphaBeta.isready();
+    fukaura.isready();
+
+    usize originalHash = 0, replacementHash = 0;
+    if (reloadEval) {
+        originalHash = alphaBeta.get_network()->get_content_hash();
+        set_option(alphaBeta, "EvalDir", reloadEval);
+        if (splitNuma)
+            set_option(alphaBeta, "NumaPolicy", splitNuma);
+        alphaBeta.isready();
+        replacementHash = alphaBeta.get_network()->get_content_hash();
+        if (replacementHash == originalHash
+            || (splitNuma && (!has_split_binding(alphaBeta)
+                              || !split_network_matches(alphaBeta, replacementHash)))
+            || alphaBeta.set_position(StartSFEN, {})) {
+            std::cerr << "replacement network was not loaded\n";
+            return 1;
+        }
+        Search::LimitsType reloadLimits;
+        reloadLimits.depth = 1;
+        reloadLimits.startTime = now();
+        alphaBeta.go(reloadLimits);
+        alphaBeta.wait_for_search_finished();
+        if (alphaResults != 1) {
+            std::cerr << "search with replacement network did not finish\n";
+            return 1;
+        }
+        set_option(alphaBeta, "EvalDir", argv[1]);
+        if (splitNuma)
+            set_option(alphaBeta, "NumaPolicy", "system");
+        alphaBeta.isready();
+        if (alphaBeta.get_network()->get_content_hash() != originalHash) {
+            std::cerr << "original network was not restored\n";
+            return 1;
+        }
+        alphaResults = 0;
+    }
+
+    // スレッド再生成ではStockfishと同様に探索マネージャーも初期化される。
+    auto* manager = alphaBeta.threads.main_manager();
+    manager->bestPreviousScore = Value(123);
+    manager->bestPreviousAverageScore = Value(456);
+    manager->previousTimeReduction = 0.25;
+    manager->lastGamePly = 42;
+    manager->callsCnt = 7;
+    alphaBeta.resize_threads();
+    manager = alphaBeta.threads.main_manager();
+    if (manager->bestPreviousScore != VALUE_INFINITE
+        || manager->bestPreviousAverageScore != VALUE_INFINITE
+        || manager->previousTimeReduction != 0.85 || manager->lastGamePly != 0
+        || manager->callsCnt != 0) {
+        std::cerr << "thread resize did not reset the search manager\n";
+        return 1;
+    }
+
+    if (!test_qsearch_psv(alphaBeta)) {
+        std::cerr << "qsearch_psv smoke test failed\n";
+        return 1;
+    }
+
+    if (alphaBeta.thread_allocation_information_as_string().find("Using 2 threads") != 0) {
+        std::cerr << "standard engine reported the wrong thread count\n";
+        return 1;
+    }
+    const auto boundCounts = alphaBeta.get_bound_thread_count_by_numa_node();
+    usize boundTotal = 0;
+    for (const auto& count : boundCounts)
+        boundTotal += count.first;
+    if (boundTotal != 2 || alphaBeta.thread_binding_information_as_string().empty()) {
+        std::cerr << "standard engine reported incorrect NUMA binding\n";
+        return 1;
+    }
+
+    EngineWrapper fukauraWrapper;
+    fukauraWrapper.set_engine(fukaura);
+    EngineWrapper alphaWrapper;
+    alphaWrapper.set_engine(alphaBeta);
+    if (alphaWrapper.get_threads() != &alphaBeta.threads
+        || std::as_const(alphaWrapper).get_threads() != &alphaBeta.threads) {
+        std::cerr << "standard engine pool is not exposed correctly\n";
+        return 1;
+    }
+    if (alphaWrapper.get_network() != &*alphaBeta.network || fukauraWrapper.get_network()) {
+        std::cerr << "engine network ownership is not exposed correctly\n";
+        return 1;
+    }
+    if (alphaBeta.get_generic_threads() != nullptr) {
+        std::cerr << "standard engine unexpectedly exposes a generic pool\n";
+        return 1;
+    }
+    if (fukauraWrapper.get_threads() != nullptr
+        || std::as_const(fukauraWrapper).get_threads() != nullptr
+        || fukauraWrapper.get_generic_threads() != &fukaura.threads
+        || fukauraWrapper.get_generic_threads()->num_threads() != 3
+        || std::as_const(fukauraWrapper).get_generic_threads() != &fukaura.threads) {
+        std::cerr << "generic FukauraOu pool is not exposed correctly\n";
+        return 1;
+    }
+
+    for (int round = 0; round < 2; ++round) {
+        const std::vector<std::string> alphaMoves = round ? std::vector<std::string>{"7g7f"}
+                                                          : std::vector<std::string>{};
+        const std::vector<std::string> fukauraMoves = round ? std::vector<std::string>{"2g2f"}
+                                                            : std::vector<std::string>{};
+        if (alphaBeta.set_position(StartSFEN, alphaMoves) || fukaura.set_position(StartSFEN, fukauraMoves)) {
+            std::cerr << "failed to set the initial position\n";
+            return 1;
+        }
+
+        Search::LimitsType alphaLimits, fukauraLimits;
+        alphaLimits.infinite = fukauraLimits.infinite = 1;
+        alphaLimits.startTime = fukauraLimits.startTime = now();
+        fukaura.searcher.search_limits.nodes_searched = 0;
+        alphaBeta.go(alphaLimits);
+        fukaura.go(fukauraLimits);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while ((alphaBeta.get_threads()->nodes_searched() == 0
+                || fukaura.searcher.search_limits.nodes_searched.load() == 0)
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool bothSearched = alphaBeta.get_threads()->nodes_searched() != 0
+                               && fukaura.searcher.search_limits.nodes_searched.load() != 0;
+
+        if (round == 0) {
+            alphaBeta.stop();
+            alphaBeta.wait_for_search_finished();
+        } else {
+            fukaura.stop();
+            fukaura.wait_for_search_finished();
+        }
+        const auto currentNodes = [&]() -> u64 {
+            return round == 0 ? fukaura.searcher.search_limits.nodes_searched.load()
+                              : alphaBeta.get_threads()->nodes_searched();
+        };
+        const auto before = currentNodes();
+        const auto progressDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (currentNodes() <= before && std::chrono::steady_clock::now() < progressDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool otherContinued = currentNodes() > before;
+
+        // 停止したエンジンを再初期化しても、もう一方の探索は継続する。
+        const auto beforeReady = currentNodes();
+        if (round == 0) {
+            // ふかうら王が探索中のまま、通常探索の評価関数も切り替える。
+            if (reloadEval)
+                set_option(alphaBeta, "EvalDir", reloadEval);
+            if (splitNuma)
+                set_option(alphaBeta, "NumaPolicy", splitNuma);
+            alphaBeta.isready();
+        } else
+            fukaura.isready();
+        const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (currentNodes() <= beforeReady && std::chrono::steady_clock::now() < readyDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool otherContinuedAfterReady = currentNodes() > beforeReady;
+
+        alphaBeta.stop();
+        fukaura.stop();
+        alphaBeta.wait_for_search_finished();
+        fukaura.wait_for_search_finished();
+
+        if (!bothSearched || !otherContinued || !otherContinuedAfterReady
+            || alphaResults != round + 1 || fukauraResults != round + 1
+            || (round == 0 && splitNuma
+                && (!has_split_binding(alphaBeta)
+                    || !split_network_matches(alphaBeta, replacementHash)))
+            || (round == 0 && reloadEval
+                && alphaBeta.get_network()->get_content_hash() != replacementHash)) {
+            std::cerr << "dual engine smoke failed: round=" << round << " both=" << bothSearched
+                      << " independent=" << otherContinued
+                      << " after ready=" << otherContinuedAfterReady << " results=" << alphaResults
+                      << "," << fukauraResults << '\n';
+            return 1;
+        }
+        if (round == 0 && reloadEval) {
+            set_option(alphaBeta, "EvalDir", argv[1]);
+            if (splitNuma)
+                set_option(alphaBeta, "NumaPolicy", "system");
+            alphaBeta.isready();
+            if (alphaBeta.get_network()->get_content_hash() != originalHash) {
+                std::cerr << "original network was not restored after concurrent reload\n";
+                return 1;
+            }
+        }
+    }
+
+    // ponderの探索が深さ上限に達しても、ponderhitまでは結果を返さない。
+    const int beforePonder = alphaResults.load();
+    Search::LimitsType ponderLimits;
+    ponderLimits.ponderMode = true;
+    ponderLimits.depth = 1;
+    ponderLimits.startTime = now();
+    alphaBeta.go(ponderLimits);
+    const auto ponderDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!alphaBeta.threads.nodes_searched() && std::chrono::steady_clock::now() < ponderDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool waitedForPonderhit = alphaBeta.threads.nodes_searched() && alphaResults == beforePonder;
+    alphaBeta.set_ponderhit(false);
+    alphaBeta.wait_for_search_finished();
+    if (!waitedForPonderhit || alphaResults != beforePonder + 1) {
+        std::cerr << "standard engine did not handle ponderhit correctly\n";
+        return 1;
+    }
+
+    // ponderhitせず停止した場合も、次の通常探索にponderフラグを持ち越さない。
+    ponderLimits.startTime = now();
+    alphaBeta.go(ponderLimits);
+    const auto stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!alphaBeta.threads.nodes_searched() && std::chrono::steady_clock::now() < stopDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    alphaBeta.stop();
+    alphaBeta.wait_for_search_finished();
+    if (alphaResults != beforePonder + 2) {
+        std::cerr << "stopped ponder search did not finish\n";
+        return 1;
+    }
+
+    Search::LimitsType normalLimits;
+    normalLimits.depth = 1;
+    normalLimits.startTime = now();
+    alphaBeta.go(normalLimits);
+    alphaBeta.wait_for_search_finished();
+    if (alphaResults != beforePonder + 3) {
+        std::cerr << "normal search did not finish after stopped ponder\n";
+        return 1;
+    }
+
+    Search::LimitsType limits;
+    limits.infinite = 1;
+    limits.startTime = now();
+    fukaura.searcher.search_limits.nodes_searched = 0;
+    alphaBeta.go(limits);
+    fukaura.go(limits);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((!alphaBeta.threads.nodes_searched() || !fukaura.searcher.search_limits.nodes_searched)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!alphaBeta.threads.nodes_searched() || !fukaura.searcher.search_limits.nodes_searched) {
+        std::cerr << "engines did not begin the destruction test search\n";
+        alphaBeta.stop();
+        alphaBeta.wait_for_search_finished();
+        fukaura.stop();
+        fukaura.wait_for_search_finished();
+        return 1;
+    }
+    // 探索中の破棄は停止を通知して待機し、Workerより先にEngineの状態を破棄しない。
+    alphaOwner.reset();
+    const auto before = fukaura.searcher.search_limits.nodes_searched.load();
+    const auto progressDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fukaura.searcher.search_limits.nodes_searched.load() <= before
+           && std::chrono::steady_clock::now() < progressDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool continued = fukaura.searcher.search_limits.nodes_searched.load() > before;
+    // ふかうら王も探索中のまま破棄し、Workerの終了を待てることを確認する。
+    fukauraOwner.reset();
+    if (alphaResults != 6 || fukauraResults != 3 || !continued) {
+        std::cerr << "destruction did not finish one search independently of the other\n";
+        return 1;
+    }
+    if (!test_reverse_destruction(argv[1], model, pvMate)) {
+        std::cerr << "standard search did not continue after FukauraOu destruction\n";
+        return 1;
+    }
+    std::cout << "dual engine smoke passed\n";
+    return 0;
+}
