@@ -1,0 +1,44 @@
+# エンジンとスレッドの構成
+
+`IEngine` は USI 側から使うインターフェース、`Engine` は局面・オプションなどの共通実装です。通常探索は `YaneuraOuEngine`、ふかうら王は `dlshogi::FukauraOuEngine` が実装します。従来の `Search::YaneuraOuEngine` も同じ型の別名として使えます。各エンジンが自分の探索に必要な状態とスレッドプールを所有します。
+
+通常探索の `ThreadPool` と `Search::Worker` は `thread.h` と `search.h` にあり、Stockfish の通常探索に対応します。ふかうら王、詰将棋エンジン、ユーザーエンジンは `extra/generic_thread.h` の `Generic::ThreadPool` と `extra/generic_worker.h` の `Generic::Worker` を使います。両プールは別の型です。
+
+通常探索では、`Search::SharedState` が Worker の生成時に必要な共有データへの参照をまとめます。Worker はエンジン全体を保持せず、そのエンジンの定跡、reductions 表などを参照します。これらはエンジンごとに独立しており、参照元より先に Worker を破棄します。`SharedState` 自体は Worker の生成時に使う一時的な受け渡し用で、Worker が参照を保持する対象ではありません。
+
+やねうら王固有の探索オプションはエンジンが所有し、各 Worker が直接参照します。探索マネージャーは Stockfish と同様にメイン Worker が所有し、スレッド再生成時に作り直します。`ThreadPool::main_manager()` の戻り値を再生成後まで保持してはいけません。
+
+## Stockfish との対応
+
+Stockfish の `Engine` に相当する通常探索の宣言は [yaneuraou-engine/yaneuraou-engine.h](yaneuraou-engine/yaneuraou-engine.h)、`search.cpp` に相当する探索処理は `engine/yaneuraou-engine/yaneuraou-search.cpp` にあります。旧ヘッダー名 `yaneuraou-search.h` でも同じ宣言を使えます。`IEngine` と共通の `Engine` は、通常探索とふかうら王などを同じプロセスで扱うために設けています。
+
+通常探索 Engine の生成・探索開始・ponder・置換表操作・評価の実装は `yaneuraou-engine/yaneuraou-engine.cpp` にあります。オプション登録、`isready()`、スレッド再生成は、SPSA のチューニング対象を含むため現時点では `yaneuraou-search.cpp` にあります。
+
+通常探索のスレッドは、Stockfish と同様に `Search::Worker` を直接生成します。汎用プールは別のエンジンのための基盤であり、通常探索の Worker の基底クラスや生成用ファクトリーは介しません。Wasm ではブラウザのメインスレッドが待機できないため、Worker の生成に専用の経路があります。
+
+`Search::Worker` のメンバー宣言順は Stockfish と完全には一致していません。順序を揃える試作ではノード数は一致しましたが、測定の変動が大きく、性能差を判断できなかったため採用していません。順序を変える際は、現役の SFNN 構成で性能を確認してください。
+
+## 自作エンジン
+
+動作する雛形は [user-engine/user-search.cpp](user-engine/user-search.cpp) にあります。`Engine` を継承する場合、少なくとも `resize_threads()` と `go()` の実装が必要です。探索を非同期で行う場合は、`stop()` と `wait_for_search_finished()` も実装します。共通 `Engine` の既定実装はどちらも何もしません。
+
+汎用プールを使う場合の流れは次のとおりです。
+
+1. エンジン自身が `Generic::ThreadPool` をメンバーに持ち、`resize_threads()` でスレッドを確保して `set_workers()` に Worker の生成関数を渡します。NUMA 配置を利用する場合は `extra/generic_numa.h` の `resize_with_numa()` を使えます。
+2. `go()` では前の探索を待ち、各 Worker のスレッド上で局面や探索条件を準備してから `start_thinking()` を呼びます。プールは全 Worker の `pre_start_searching()` の完了を待ち、メイン Worker の `start_searching()` を非同期に開始します。
+3. 補助 Worker を使う場合は、メイン Worker が `start_searching()` で補助 Worker を起動し、`wait_for_helpers()` で終了を待ちます。停止可能な探索では各 Worker がプールの `stop` を監視します。
+4. `stop()` は停止を通知し、`wait_for_search_finished()` は探索の終了を待ちます。Worker が参照するエンジンのメンバーより先に Worker を破棄してください。デストラクタで `shutdown()` を呼ぶと、停止・待機後に Worker とスレッドを破棄し、停止状態を保てます。
+
+ponder に対応する場合は、`go()` で `limits.ponderMode` を探索前に反映し、`set_ponderhit()` で探索中の状態を更新します。制御側と Worker の両方から参照する状態は同期が必要です。ユーザーエンジンの雛形では `std::atomic_bool` を使っています。
+
+`resize()`、`shutdown()`、`set_workers()`、`run_on_thread()`、`wait_on_thread()` は制御側から呼びます。Worker は担当スレッド上で生成され、探索終了後に制御側のスレッドで破棄されます。`shutdown()` 後に再利用する場合は、`resize()` でスレッドを作り、`set_workers()` で Worker を用意してください。`start_thinking()` はスレッドと Worker が１個以上ある状態で呼びます。探索中に `nodes_searched()` を使う Worker は、並行して読み取れるカウンターを返す必要があります。
+
+エンジンにプールへのアクセスを公開する場合は `get_generic_threads()` を override します。通常探索用の `get_threads()` ともに、使用しないプールの既定値は `nullptr` です。
+
+## 生成と同時利用
+
+通常の起動では、ビルド対象のエンジンが実装する `make_engine()` でインスタンスを生成し、`USIEngine::set_engine()` に渡します。独自エンジンではユーザーエンジンの例と同様に `make_engine()` を定義します。
+
+Linux の `DUAL_ENGINE=1` ビルドでは、固定した SFNN の通常探索と CPU 版ふかうら王を同じプロセスに組み込めます。両方を実際に生成して操作する例は [../testcmd/dual_engine_smoke.cpp](../testcmd/dual_engine_smoke.cpp)、ビルド方法は [../../tools/build/README.md](../../tools/build/README.md#実験用の両エンジン同時ビルド) を参照してください。通常の USI エントリーポイントは一つのエンジンを操作します。
+
+Wasm の汎用プール利用エンジンは、ブラウザのメインスレッドで待機しないよう USI コマンドを専用スレッドで処理します。ふかうら王の Wasm テストはダミー推論を使用しており、実際の Wasm 向け推論バックエンドは含まれていません。

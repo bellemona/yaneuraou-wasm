@@ -1,0 +1,78 @@
+# for Linux environment
+name: Make CI (for WebAssembly)
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - "**"
+
+jobs:
+  build-wasm:
+    # ubuntu-latest = ubuntu-22.04
+    # https://docs.github.com/ja/actions/using-github-hosted-runners/about-github-hosted-runners
+    # https://github.com/actions/virtual-environments/blob/main/images/linux/Ubuntu2004-Readme.md
+    runs-on: ubuntu-22.04
+
+    strategy:
+      matrix:
+        edition:
+          - halfkp
+          - halfkp.noeval
+          - halfkpe9.noeval
+          - halfkpvm.noeval
+          - k-p
+          - k-p.noeval
+          - material
+          - material9
+          - user
+          - yaneuraou-mate
+          - tanuki-mate
+          - deep-mock
+
+    steps:
+      - name: Checkout own repository
+        uses: actions/checkout@v3
+        with:
+          path: main
+
+      - name: docker pull
+        run: |
+          docker pull emscripten/emsdk:3.1.43
+
+      - name: build wasm
+        run: |
+          if [ '${{ matrix.edition }}' = 'user' ]; then
+            docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 bash -c 'mkdir -p build/wasm/user/lib && cd source && make -j2 tournament COMPILER=em++ TARGET_CPU=WASM YANEURAOU_EDITION=USER_ENGINE TARGET=../build/wasm/user/lib/yaneuraou.user.js EM_EXPORT_NAME=YaneuraOu_User EM_INITIAL_MEMORY_SIZE=134217728'
+          elif [ '${{ matrix.edition }}' = 'deep-mock' ]; then
+            docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 python3 tools/build/tests/build_wasm_deep_mock.py build/wasm/deep-mock/lib/yaneuraou.deep-mock.js
+          else
+            docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 node tools/build/wasm_build.js ${{ matrix.edition }}
+          fi
+
+      - name: test wasm search threads
+        if: matrix.edition == 'material'
+        run: |
+          docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 node tools/build/tests/wasm_thread_smoke.js build/wasm/material/lib/yaneuraou.material.js
+
+      - name: test wasm generic user engine
+        if: matrix.edition == 'user'
+        run: |
+          docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 node tools/build/tests/wasm_generic_user_smoke.js build/wasm/user/lib/yaneuraou.user.js
+
+      - name: test wasm generic mate engine
+        if: matrix.edition == 'yaneuraou-mate' || matrix.edition == 'tanuki-mate'
+        run: |
+          docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 node tools/build/tests/wasm_generic_mate_smoke.js build/wasm/${{ matrix.edition }}/lib/yaneuraou.${{ matrix.edition }}.js
+
+      - name: test wasm generic deep engine with mock inference
+        if: matrix.edition == 'deep-mock'
+        run: |
+          docker run --rm -v ${PWD}/main:/src emscripten/emsdk:3.1.43 node tools/build/tests/wasm_generic_deep_smoke.js build/wasm/deep-mock/lib/yaneuraou.deep-mock.js
+
+      # - uses: actions/upload-artifact@v4
+      #   with:
+      #     name: build-wasm_${{ github.run_number }}_${{ matrix.edition }}_${{ github.sha }}
+      #     path: ./main/build/**/**/*
