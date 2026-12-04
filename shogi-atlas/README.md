@@ -2,13 +2,13 @@
 
 将棋Atlas（https://shogi-atlas.com ）は、1 局の画面で見ている局面をブラウザの中で読むために、やねうら王を WebAssembly に組み立てたもの（`yaneuraou.js`・`yaneuraou.wasm`）を配っています。このリポジトリは、その完成品に対応するソース一式です（GPLv3 第 6 条の「対応するソース」）。
 
-- 元のソース：https://github.com/yaneurao/YaneuraOu のコミット `17949626ec8542ce5eb1e346954b36fe207a3c4d`（最初のコミットにそのまま入れた）
+- 元のソース：https://github.com/yaneurao/YaneuraOu のコミット `17949626ec8542ce5eb1e346954b36fe207a3c4d`
 - ライセンス：GPLv3（`LICENSE`）。やねうら王の著作権は作者のものです
 - 将棋Atlas のアプリ本体は、エンジンと USI の文字列だけでやりとりする別のプログラムで、このリポジトリには含みません
 
 ## 元のソースから変えたところ
 
-ソースのコードは変えていません。iPhone の Safari でメモリが足りなくならないよう、`source/Makefile` の em++ 向けの設定を 3 つだけ変えました（2 つ目のコミット）。
+ソースのコードは変えていません。iPhone の Safari でメモリが足りなくならないよう、`source/Makefile` の em++ 向けの設定を 3 つだけ変えました。
 
 ```diff
 -		LDFLAGS += -s PTHREAD_POOL_SIZE=32
