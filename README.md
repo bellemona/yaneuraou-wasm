@@ -1,4 +1,10 @@
-﻿<p>
+# yaneuraou-wasm
+
+将棋Atlas（https://shogi-atlas.com ）がブラウザで使っている、やねうら王の WebAssembly 版のソースです。元のソースからの変更点と組み立て方は [shogi-atlas/README.md](shogi-atlas/README.md) にあります。以下はやねうら王の元の README です。
+
+---
+
+<p>
 <a href="https://github.com/yaneurao/YaneuraOu/actions/workflows/make-msys2.yml"><img align="left" alt="Make CI (MSYS2 for Windows)" src="https://github.com/yaneurao/YaneuraOu/actions/workflows/make-msys2.yml/badge.svg?event=push"></a>
 <a href="https://github.com/yaneurao/YaneuraOu/actions/workflows/make-deep-windows.yml"><img align="left" alt="Make CI (DeepLearning for Windows)" src="https://github.com/yaneurao/YaneuraOu/actions/workflows/make-deep-windows.yml/badge.svg?event=push"></a>
 <a href="https://github.com/yaneurao/YaneuraOu/actions/workflows/make-mingw.yml"><img align="left" alt="Make CI (MinGW for Windows)" src="https://github.com/yaneurao/YaneuraOu/actions/workflows/make-mingw.yml/badge.svg?event=push"></a>
